@@ -9,30 +9,37 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import config, github
+from .chunks import chunk_info
 from .consolidate import read_ledger
 
 
-def release_day(tag: str) -> datetime | None:
-    if not tag.startswith(config.RELEASE_PREFIX):
-        return None
-    try:
-        return datetime.strptime(tag[len(config.RELEASE_PREFIX):], "%Y-%m-%d").replace(tzinfo=timezone.utc)
-    except ValueError:
-        return None
+MAX_LOOKBACK_DAYS = 90
 
 
-def raw_releases(since: datetime | None = None, until: datetime | None = None) -> list[dict]:
-    out = []
-    for rel in github.list_releases(max_pages=10):
-        day = release_day(rel.get("tag_name", ""))
-        if day is None:
-            continue
-        if since and day < since:
-            continue
-        if until and day >= until:
-            continue
-        out.append(rel)
-    return sorted(out, key=lambda r: r["tag_name"])
+def raw_releases(since: datetime, until: datetime | None = None) -> list[dict]:
+    """Raw releases for UTC days in [since, until) (until defaults to now, inclusive of today)."""
+    last = until - timedelta(days=1) if until else None
+    return github.raw_releases(since, last, config.RELEASE_PREFIX)
+
+
+def lookback_start(ledger_chunks, now: datetime, days: int) -> datetime:
+    """First UTC day to scan for chunks to ingest.
+
+    Normally `days` back. But if consolidation has been failing for longer than
+    that (2026-11-12..12-06: 23 days), a fixed window would silently skip the
+    days that fell out of it, although their raw chunks are safe in Releases.
+    So reach back to the day of the newest ingested chunk when that is older,
+    capped at MAX_LOOKBACK_DAYS."""
+    today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    start = today - timedelta(days=days)
+    newest = None
+    for name in ledger_chunks:
+        info = chunk_info(Path(str(name)))
+        if info and (newest is None or info.started_utc > newest):
+            newest = info.started_utc
+    if newest is not None:
+        start = min(start, newest.replace(hour=0, minute=0, second=0, microsecond=0))
+    return max(start, today - timedelta(days=MAX_LOOKBACK_DAYS))
 
 
 def download_asset(asset: dict, dest: Path, attempts: int = 4) -> Path:
@@ -62,8 +69,9 @@ def download_asset(asset: dict, dest: Path, attempts: int = 4) -> Path:
 
 
 def download_recent(dest: Path, *, days: int = 14, data_dir: Path = config.DATA_DIR) -> list[Path]:
-    since = datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0) - timedelta(days=days)
     done = set(read_ledger(data_dir)["chunk"])
+    since = lookback_start(done, datetime.now(timezone.utc), days)
+    print(f"[download] scanning releases from {since:%Y-%m-%d}", flush=True)
     got = []
     for rel in raw_releases(since=since):
         for asset in github.release_assets(rel):

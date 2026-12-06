@@ -1,38 +1,62 @@
-# Restarts the snapshot chain if it has stopped.
+# Watches the snapshot chain and restarts it if capture has stopped.
 #
-# The chain (snapshot.yml) queues its own successor, but a run that never
-# starts cannot: on 2026-10-05 19:19 GitHub failed to assign a runner, the run
-# was cancelled before any step, and capture stopped for hours. This guard
-# runs every 10 minutes (GitHub's cron is late and sometimes skips, so `daily`
-# restarts the chain too). It only starts a run when none is queued or running,
-# so it can never create duplicates; pacing in snapshot.yml keeps >= 285 s
-# between fetches regardless.
+# Two checks per pass (python -m sitr chain-guard, sitr/chain.py):
+#  1. run status: if no snapshot run is queued or running, start one. Runs
+#     queued for more than 30 min are treated as dead (2026-11-22..12-06: one
+#     sat queued for 14 days and everything that trusted the run list did nothing).
+#  2. the data itself: if the newest *_snap_* asset in today's raw-YYYY-MM-DD
+#     release is older than 20 min, open/refresh the alert issue
+#     [sitr-alert:snapshot-data-stale] and dispatch snapshot.yml, whatever the
+#     run list says. The issue closes itself when chunks arrive again.
+#  Also: if sin.json has not been captured for 12 h, start `daily` (its cron
+#  skipped 2026-12-01 entirely and 288 trend minutes were lost).
+#
+# Trigger. GitHub's cron cannot be relied on: scheduled every 10 min, this
+# workflow fired about 3 times a day. So one job now LOOPS: a pass every 10 min
+# for 5.5 h, then it dispatches its successor (workflow_dispatch from
+# GITHUB_TOKEN is allowed to start a run). The cron and `daily` only relight the
+# loop if it died; a run that finds an older loop alive exits in seconds.
+# Cost: one runner around the clock, free on a public repository.
+# This still depends on GitHub Actions. For a trigger outside GitHub, see
+# README "External trigger (optional)".
+#
+# Pacing in snapshot.yml keeps >= 285 s between fetches however many runs are
+# dispatched, and its concurrency group collapses duplicates.
 #
 # Not used: an `on: workflow_run` trigger. Snapshot runs are started by
 # GITHUB_TOKEN, and events caused by GITHUB_TOKEN do not start workflows (only
 # workflow_dispatch/repository_dispatch are exempt; GitHub docs), and on
 # 2026-10-05 it indeed did not fire after chain runs.
+#
+# To STOP the guard: Actions -> chain-guard -> "..." -> Disable workflow.
 name: chain-guard
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "13,43 * * * *"   # relight only; off the hour, where GitHub drops fewer schedules
   workflow_dispatch:
+    inputs:
+      handover_from:
+        description: "Run id of the guard loop that started this one (set automatically)"
+        required: false
+        default: ""
 
 permissions:
   actions: write
   contents: read
+  issues: write   # the data-stale alert
 
-concurrency:
-  group: chain-guard
-  cancel-in-progress: false
+# No concurrency group on purpose: a successor queued behind a 5.5 h job would
+# look exactly like the stuck run this guard exists to catch. Duplicates are
+# resolved in code (the oldest live loop wins).
 
 jobs:
   guard:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 350
     env:
       GITHUB_TOKEN: ${{ github.token }}
+      HANDOVER_FROM: ${{ inputs.handover_from }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -40,5 +64,5 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Restart the chain if idle
-        run: python -m sitr chain-restart
+      - name: Guard loop (run status + data freshness, every 10 min)
+        run: python -m sitr chain-guard --loop-minutes 330 --every 600 --handover-from "$HANDOVER_FROM"

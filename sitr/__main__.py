@@ -102,7 +102,11 @@ def cmd_daily(a) -> int:
             "Close this issue once noted in the methodology log.", repeat_after_h=1e9)
     print(gaps.report(data))
     if not a.skip_watchdog:
-        watchdog.check()
+        try:
+            watchdog.check()
+        except Exception as e:  # noqa: BLE001 - a GitHub API hiccup must not fail a finished consolidation
+            print(f"::warning::watchdog could not run ({type(e).__name__}: {e}); "
+                  "chain-guard checks capture freshness independently", flush=True)
     return 0
 
 
@@ -133,6 +137,16 @@ def cmd_chain_next(a) -> int:
 def cmd_chain_restart(a) -> int:
     from .chain import restart_if_idle
     print(f"[chain-guard] {restart_if_idle()}", flush=True)
+    return 0
+
+
+def cmd_chain_guard(a) -> int:
+    from . import chain
+    if a.loop_minutes > 0:
+        print(f"[chain-guard] {chain.guard_loop(a.loop_minutes, a.every, handover_from=a.handover_from)}", flush=True)
+    else:
+        for line in chain.guard():
+            print(f"[chain-guard] {line}", flush=True)
     return 0
 
 
@@ -211,6 +225,12 @@ def main(argv=None) -> int:
 
     s = sub.add_parser("chain-restart", help="start a snapshot run if none is queued or running")
     s.set_defaults(func=cmd_chain_restart)
+
+    s = sub.add_parser("chain-guard", help="run-status check + data freshness check; optionally loop")
+    s.add_argument("--loop-minutes", type=float, default=0, help="keep checking for this long (0 = check once)")
+    s.add_argument("--every", type=float, default=600, help="seconds between checks when looping")
+    s.add_argument("--handover-from", default="", help="run id of the guard loop that started this one")
+    s.set_defaults(func=cmd_chain_guard)
 
     s = sub.add_parser("pace", help="wait until min-interval seconds after the last snapshot chunk")
     s.add_argument("--min-interval", type=float, default=285)

@@ -55,6 +55,10 @@ jobs:
         run: python -m sitr daily --chunks chunks
 
       - name: Commit data
+        # always(): the watchdog fails this job on purpose when capture is stale,
+        # and that must not stop data being committed or the chain restarted
+        # (2026-11-22..12-06 both were skipped on every run while capture was down).
+        if: always()
         run: |
           date -u +%Y-%m-%dT%H:%M:%SZ > data/manifest/last_daily_run.txt
           git config user.name "sitr-bot"
@@ -67,10 +71,10 @@ jobs:
           done
 
       - name: Keep scheduled workflows enabled, and restart the snapshot chain if it died
+        if: always()
         run: |
           for wf in snapshot.yml daily.yml exports.yml; do gh workflow enable "$wf" || true; done
-          active=$(gh run list --workflow snapshot.yml --limit 20 --json status             --jq '[.[] | select(.status!="completed")] | length')
-          if [ "$active" = "0" ]; then echo "snapshot chain not running: restarting"; gh workflow run snapshot.yml --ref main; fi
+          python -m sitr chain-restart   # same logic as chain-guard: ignores and force-cancels stale queued runs
 
       - name: Alert if backstop upload failed
         if: steps.upload.outcome == 'failure'

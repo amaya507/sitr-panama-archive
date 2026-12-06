@@ -5,14 +5,17 @@ to stderr instead, so local runs never fail because GitHub is unreachable.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
 API = "https://api.github.com"
+GET_ATTEMPTS = 4   # GETs only: a retried POST could dispatch or comment twice
 
 
 def repo() -> str:
@@ -32,19 +35,52 @@ def request(method: str, path: str, data: dict | None = None, *, auth: bool = Tr
     body = json.dumps(data).encode() if data is not None else None
     if body is not None:
         headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=body, method=method, headers=headers)
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw = resp.read()
-        return json.loads(raw) if raw else None
+    attempts = GET_ATTEMPTS if method == "GET" else 1
+    for i in range(1, attempts + 1):
+        req = urllib.request.Request(url, data=body, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read()
+                return json.loads(raw) if raw else None
+        except urllib.error.HTTPError as e:
+            if e.code < 500 or i == attempts:   # 4xx (e.g. 404 = no such release) is an answer, not a glitch
+                raise
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError):
+            if i == attempts:
+                raise
+        _sleep(2 ** i)
 
 
-def list_releases(max_pages: int = 3) -> list[dict]:
+def _sleep(seconds: float) -> None:   # separate so tests can make retries instant
+    time.sleep(seconds)
+
+
+def release_by_tag(tag: str) -> dict | None:
+    """One release, or None if it does not exist (a day with no uploads has no release)."""
+    try:
+        return request("GET", f"/repos/{repo()}/releases/tags/{tag}")
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def raw_releases(first_day: datetime, last_day: datetime | None = None, prefix: str = "raw-") -> list[dict]:
+    """The raw-YYYY-MM-DD releases for each UTC day in [first_day, last_day], oldest first.
+
+    Looked up one tag at a time ON PURPOSE. `GET /releases` embeds every asset of
+    every release; with ~290 assets a day that response reached 25 MB by
+    2026-11-12 and GitHub answered 502/504 or cut the body off, which failed the
+    `daily` download step on 46 of 47 runs from 2026-11-12 to 2026-12-06. A
+    single release is ~0.6 MB and returns in under a second."""
+    last_day = last_day or datetime.now(timezone.utc)
+    day = first_day.replace(hour=0, minute=0, second=0, microsecond=0)
     out = []
-    for page in range(1, max_pages + 1):
-        batch = request("GET", f"/repos/{repo()}/releases?per_page=100&page={page}")
-        out += batch
-        if len(batch) < 100:
-            break
+    while day <= last_day:
+        rel = release_by_tag(f"{prefix}{day:%Y-%m-%d}")
+        if rel is not None:
+            out.append(rel)
+        day += timedelta(days=1)
     return out
 
 

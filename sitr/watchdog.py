@@ -15,17 +15,9 @@ CADENCE_ALERT_FRACTION = 0.5            # alert below half the expected snapshot
 
 
 def recent_chunks(days: int = 2) -> list:
+    since = datetime.now(timezone.utc) - timedelta(days=days)
     names = []
-    for rel in github.list_releases(max_pages=1):
-        tag = rel.get("tag_name", "")
-        if not tag.startswith(config.RELEASE_PREFIX):
-            continue
-        try:
-            day = datetime.strptime(tag[len(config.RELEASE_PREFIX):], "%Y-%m-%d").replace(tzinfo=timezone.utc)
-        except ValueError:
-            continue
-        if datetime.now(timezone.utc) - day > timedelta(days=days + 1):
-            continue
+    for rel in github.raw_releases(since, prefix=config.RELEASE_PREFIX):
         names += [a["name"] for a in github.release_assets(rel)]
     infos = [chunk_info(Path(n)) for n in names]
     return sorted([i for i in infos if i], key=lambda i: i.started_utc)

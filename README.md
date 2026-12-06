@@ -229,8 +229,8 @@ Six GitHub Actions workflows (public repo: Actions minutes are free):
 | workflow | schedule (UTC) | does |
 |---|---|---|
 | `snapshot` | every ~5 min, **self-dispatching chain** (no cron) | wait until ≥285 s after the previous chunk; fetch the 6 endpoints once each, sequentially; upload one chunk to today's release; dispatch the next run. Stdlib only |
-| `daily` | 06:17 and 18:17 | backstop `sin.json` fetch + dead-endpoint probe; download un-ingested chunks (14-day look-back); parse into `data/`; manifests; gap report; alerts; watchdog; **commit**; re-enable schedules |
-| `chain-guard` | every 10 min (cron; late under load) | if no snapshot run is queued or running, start one |
+| `daily` | 06:17 and 18:17 | backstop `sin.json` fetch + dead-endpoint probe; download un-ingested chunks (14-day look-back, extended back to the last ingested day if consolidation has been failing for longer); parse into `data/`; manifests; gap report; alerts; watchdog; **commit**; re-enable schedules |
+| `chain-guard` | **one job loops**, a pass every 10 min for 5.5 h, then starts its successor; cron (:13, :43) and `daily` only relight it | (1) if no snapshot run is queued or running, start one; (2) **data check**: if the newest `*_snap_*` asset in today's release is older than 20 min, raise `snapshot-data-stale` and dispatch `snapshot`, whatever the run list says; (3) if `sin.json` has not been captured for 12 h, start `daily` |
 | `ops` | when `ops/requests.json` is pushed | maintenance with the repo's own token: close listed issues; restart the chain if idle |
 | `exports` | Mon 07:43 | rebuild consolidated exports and publish them to the `exports` release |
 | `tests` | on push | the test suite, with `TZ=Asia/Kolkata` to show the runner timezone doesn't leak into the data |
@@ -258,12 +258,41 @@ Design choices, and why:
   without occupying a runner; without it the pace step waits on the runner.
   The real cadence is recorded per day in `snapshot_cadence.csv`, printed by the
   gap report, and alerted on (`snapshot-cadence`).
+* **Health is judged from the data, not from run status.** From 2026-11-22 to
+  12-06 a dispatched run sat "queued" for 14 days; the chain and the guard both
+  read it as a live successor and did nothing, while every run reported success.
+  The guard now also reads the release: no new `*_snap_*` chunk for 20 min means
+  capture is down. And because `chain-guard`'s cron fired about 3 times a day
+  instead of 144, the guard is a loop inside one job rather than a schedule.
+* **Releases are looked up one tag at a time.** `GET /releases` embeds every asset
+  of every release; at ~290 assets a day the response reached 25 MB by 2026-11-12
+  and GitHub answered 502/504, failing `daily`'s download step for 3.5 weeks.
+  `sitr/github.py: raw_releases` asks for `raw-YYYY-MM-DD` per day instead.
+  A missing day (2026-12-01: no snapshot and no `daily` run, so nothing was
+  uploaded and no release was created) is simply skipped.
 * **The 60-day inactivity rule.** GitHub disables scheduled workflows in repos with no activity
   for 60 days. The daily job commits `last_daily_run.txt` on every run and
   calls `gh workflow enable` for all three.
 * The HTTP client (`sitr/fetch.py`): 30 s timeout, 4 attempts with exponential
   backoff (2, 4, 8 s + jitter), honours `Retry-After`, retries on 5xx/429/timeouts
   and truncated JSON, never retries 4xx. A 1 s pause between endpoints.
+
+### External trigger (optional)
+
+Everything above still runs on GitHub Actions. If Actions cannot hand out
+runners at all, the guard loop is stuck too. A trigger outside GitHub removes
+that dependency; it takes five minutes and is not set up by default because it
+needs a token stored with a third party:
+
+1. GitHub → Settings → Developer settings → Fine-grained tokens: repository
+   `sitr-panama-archive` only, permission **Actions: Read and write**, nothing else.
+2. cron-job.org → create job, every 15 min, `POST`
+   `https://api.github.com/repos/amaya507/sitr-panama-archive/actions/workflows/chain-guard.yml/dispatches`
+   with headers `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`
+   and body `{"ref":"main"}`. Expected answer: `204`.
+
+Each call starts a `chain-guard` run that exits in seconds if a loop is alive
+and takes over if none is.
 
 ## 7. Completeness and verification
 
@@ -294,6 +323,7 @@ condition clears (except gaps and drift, which you close after noting them).
 | key | meaning | what to do |
 |---|---|---|
 | `snapshot-stale` | no successful fetch in 90 min | Actions tab → `snapshot`. Disabled? Enable it. Failing? Read the log. GitHub outage? Wait. |
+| `snapshot-data-stale` | newest `*_snap_*` chunk in the releases is older than 20 min (raised by `chain-guard`, from the data, every 10 min) | a snapshot run has already been dispatched. Still open after 30 min: Actions → `snapshot` → cancel anything queued or running → *Run workflow* |
 | `snapshot-cadence` | fewer than half the expected snapshots in 12 h | the chain has stopped: Actions → `snapshot` → *Run workflow* restarts it. Check the last run's log for why it didn't dispatch |
 | `sin-stale` | no `sin.json` for 6 h | **Urgent**: trend data older than 24 h is lost for good if this lasts. Run `trend-capture` from any machine and upload the chunk (§13). |
 | `fetch-failing` | every endpoint failed in one run | usually the site is down; check <https://sitr.cnd.com.pa/m/> in a browser |
